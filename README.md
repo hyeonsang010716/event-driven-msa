@@ -1,151 +1,181 @@
-<p align="center">
-  <img alt="저렴한끼" src="./docs/cover.png" width="900">
-</p>
+# MSA Event Backend
 
-<p align="center">
-  <img alt="저렴한끼" src="./docs/name.png" width="100">
-</p>
+**Outbox 패턴 + Kafka 이벤트 Saga + DLQ + Circuit Breaker 까지 갖춘 이벤트 드리븐 백엔드.** <br>
+FastAPI 기반 2-서비스 MSA로, 메시지 중복·유실·정체를 모두 차단한 production-ready 신뢰성 인프라.
 
-<p align="center">
-<b>가까운 매장에서 실시간으로</b>
-</br>
-<b>샐러드 랜덤팩을 주문하고 픽업하세요!</b>
-</p>
-
-<p align="center">
-  <a href="https://nodejs.org/">Node 18+</a> ·
-  <a href="https://fastapi.tiangolo.com/">FastAPI</a> ·
-  <a href="https://www.postgresql.org/">PostgreSQL</a> ·
-  <a href="https://www.mongodb.com/">MongoDB</a> ·
-  <a href="https://redis.io/">Redis</a> ·
-  <a href="https://vitejs.dev/">Vite</a> ·
-  <a href="https://pnpm.io/">pnpm</a> ·
-  <a href="https://www.docker.com/">Docker</a> ·
-  <a href="https://docs.github.com/ko/actions">GitHub Actions</a> ·
-  OAuth 2.0 (<a href="https://developers.naver.com/docs/login/api/api.md">Naver</a>/<a href="https://developers.google.com/identity/protocols/oauth2?hl=ko">Google</a>)
-</p>
+> **도메인 컨텍스트**: 마감 임박 음식 픽업 주문 플랫폼. <br>셀러가 가게 마감 전 남은 음식 등록 → 고객 픽업 시간대 결제 + 수령. PortOne 결제 도메인은 별도 backend 로 분리, 두 서비스 사이는 Kafka 이벤트 + 동기 internal API 혼용.
 
 ---
 
-## 목차
+## 아키텍처
 
-- [프로젝트 개요](#-프로젝트-개요)
-- [기능 요약](#-기능-요약)
-- [아키텍처](#-아키텍처)
-- [기술 스택](#-기술-스택)
-- [레포지토리 구조](#-레포지토리-구조)
-- [도메인/DB 개요](#-도메인db-개요)
-- [스케줄러 작업](#-스케줄러-작업)
-- [보안/인증](#-보안인증)
-- [CI/CD](#-cicd)
-- [기여](#-기여)
-- [라이선스](#-라이선스)
+![architecture](docs/architecture.png)
+
+핵심: **결제는 payment-backend 가 단독 소유**. main-backend 가 PortOne 호출하지 않는다. 두 서비스 사이 통신은 (1) 즉시성 필요한 read/write 는 sync HTTP (`/api/internal/*` + 토큰), (2) 비즈니스 부수효과 / 자동 retry 가 필요한 흐름은 Kafka 이벤트.
 
 ---
 
-## 📌 프로젝트 개요
+## 두 서비스 분담
 
-**저렴한끼(Cheap-Bob)** 폐기할 샐러드로 건강한 한끼를 저렴하게.
-마감세일 샐러드 랜덤판매 플랫폼입니다.
-
-- 소비자: 프리미엄 샐러드/포케를 **저렴하게 선구매 → 픽업**
-- 판매자: 폐기 직전 재고를 **수익화 → 폐기율/원가 손실 감소**
-- 사회적 가치: **음식물 쓰레기 저감, ESG 실천, 1인 가구 건강 증진**
-
----
-
-## ✨ 기능 요약
-
-- 🥬 **마감세일 랜덤팩**: 매장별 남는 재료 기반 랜덤 구성/고정가 판매
-- 🕒 **주문 상태 추적**: 예약 → 수락 → 완료/취소 실시간 확인
-- 📱 **QR 픽업 인증**: 인앱 스캐너로 수령 시점 인증/로그 남김
-- 👤 **개인화**: 영양 목표/선호 토핑/알레르기 기반 추천
-- 🔁 **자동화 스케줄링**: 마감 자동 환불, 재고 초기화, 결제 이탈 복구 등
-- 📧 **이메일 알림**: 주문/수락/취소 비동기 메일 발송(BackgroundTasks)
+| | main-backend | payment-backend |
+|---|---|---|
+| 포트 | 8000 | 8001 |
+| 데이터 | main-postgres + mongodb + redis | payment-postgres |
+| 도메인 | auth, customer, seller, order | payment (StorePaymentInfo, CartItem) |
+| 외부 의존 | Google/Kakao/Naver OAuth, AWS S3, SMTP | PortOne v2 REST |
+| 스케줄러 | 재고 리셋 · 운영정보 반영 · 미완료 환불 재시도 · 픽업 마감 자동취소 · history 이관 | cart 만료 정리 |
+| 발행 토픽 | `seller.store.withdrawn`, `order.refund.requested` | `payment.refund.completed`, `payment.refund.failed` |
+| 소비 토픽 | `payment.refund.completed`, `payment.refund.failed` | `seller.store.withdrawn`, `order.refund.requested` |
 
 ---
 
-## 🏗 아키텍처
+## 환불 Saga 흐름
 
-<p align="center">
-  <img alt="저렴한끼" src="./docs/system-architecture.png" width="900">
-  <img alt="저렴한끼" src="./docs/database-architecture.png" width="900">
-</p>
+가게 마감 / 픽업 마감 자동 환불 시나리오. **사용자 응답 시간이 주문 개수에 비례하지 않도록 막는다**.
 
----
+![saga](docs/saga.png)
 
-## 🧰 기술 스택
-
-| 영역             | 사용 기술                                                                                             |
-| ---------------- | ----------------------------------------------------------------------------------------------------- |
-| **Frontend**     | React, Vite, TypeScript, pnpm, TailwindCSS                                                            |
-| **Backend**      | FastAPI, Pydantic, SQLAlchemy, Beanie                                                                 |
-| **DB/Cache**     | PostgreSQL, MongoDB, Redis                                                                            |
-| **Infra/DevOps** | Docker, GitHub Actions, Object Storage(백업), Naver Cloud                                             |
-| **Auth**         | OAuth 2.0 (Naver/ Google), JWT                                                                        |
-| **기타**         | APScheduler, BackgroundTasks(메일), In-Web QR Scanner, Naver Map API, Daum Map API, Daum Postcode API |
-
-<p align="center">
-  <img alt="기술 스택" src="./docs/skills.png" width="900">
-</p>
+**핵심 보장:**
+- **No dual-write** — 한 트랜잭션에서 비즈니스 INSERT 와 outbox INSERT 가 함께 커밋
+- **결제 단위 순서 보장** — partition key `aggregate_id=payment_id`
+- **Effectively-once** — 양쪽 consumer `ProcessedEvent` ledger 로 at-least-once 중복 흡수
+- **False CRITICAL 방지** — PortOne 4xx 시 `fetch_status` 재조회로 race 흡수
 
 ---
 
-## 📂 레포지토리 구조
+## 신뢰성 인프라
 
-- [Frontend](./frontend/README.md)
-- [Backend](./backend/README.md)
+### Outbox
 
----
+![outbox](docs/outbox.png)
 
-## 🧠 도메인/DB 개요
+`stock_operation_log` 와 같은 PK 멱등 패턴을 ledger 에 적용.
 
-- **Seller/Store**: 매장, 운영정보(요일별 영업/픽업), 주소, 결제설정, SNS
-- **Product**: 가격/할인율/재고/버전관리(낙관적 락), 영양정보(N:N)
-- **Customer**: 상세/즐겨찾기/선호 메뉴·토핑·영양·알레르기
-- **Order**: 장바구니 → 주문(예약/수락/완료/취소), 시점 스냅샷(가격/할인/선호)
-- **Logs**: 픽업 QR 인증, 상태 전이 이력, 메일 발송 결과
+### DLQ
 
----
+![DLQ](docs/DLQ.png)
 
-## ⏱ 스케줄러 작업
+`CONSUMER_MAX_ATTEMPTS=5`. partition stall 차단이 핵심 — 한 잘못된 메시지가 후속 메시지 처리를 막지 않는다.
 
-- **가게 마감 시**: 수락 중 주문 **자동 완료 처리**
-- **픽업 마감 시**: 예약 상태 주문 **자동 환불 처리**
-- **매일 04시**: **재고 초기화**, 운영정보 예약반영, 탈퇴 요청 사용자 삭제
-- **결제 이탈**: 장시간 결제 점유 시 **재고 복구 + 주문 권한 취소**
-- **장애 복구**: 서버 다운 중 누락된 주문 **보정 환불**
+### Circuit Breaker
 
----
+4개 외부 의존성마다 인스턴스:
 
-## 🔐 보안/인증
+| 위치 | breaker |
+|---|---|
+| main-backend → payment-backend | `payment-backend` |
+| payment-backend → main-backend.seller | `main-backend:seller` |
+| payment-backend → main-backend.order | `main-backend:order` |
+| payment-backend → PortOne | `portone` |
 
-- **OAuth 2.0**: Naver(승인 완료) / Google(승인 진행)
-- **JWT**: 액세스 토큰 암·복호화, 만료/블랙리스트 전략
-- **권한**: 소비자/판매자 분리, 엔드포인트 스코프 기반 접근 제어
-- **백업**: 배포 산출물 zip → Object Storage 보관
+`/health` 에서 state snapshot 노출. `CLOSED → OPEN`(N 연속 실패) `→ HALF_OPEN`(recovery_timeout 경과) `→ CLOSED` 또는 `OPEN`.
 
 ---
 
-## 🚚 CI/CD
+## 디렉토리
 
-- **GitHub Actions**: PR 검사/빌드/테스트/이미지 빌드
-- **Webhook**: 배포 서버/SourceCommit 파이프라인 트리거
-- **배포**: Docker 컨테이너 **무중단 교체(blue/green 또는 rolling)**
-- **아티팩트**: 빌드 산출물 zip을 Object Storage에 보관(롤백 대비)
-<p align="center">
-  <img alt="기술 스택" src="./docs/cicd.png" width="900">
-</p>
+```
+.
+├── docker-compose.yml          # 9 서비스 — main-postgres, payment-postgres, mongo, redis, kafka, kafka-init, kafka-ui, 두 backend
+│
+├── main-backend/
+│   ├── app/
+│   │   ├── api/
+│   │   │   ├── v1/router.py            # /api/v1 외부 API 집계
+│   │   │   └── internal/router.py      # /api/internal service-to-service
+│   │   ├── domain/
+│   │   │   ├── auth/                   # OAuth + JWT
+│   │   │   ├── customer/
+│   │   │   ├── seller/
+│   │   │   │   ├── event/withdrawn.py  # outbox 이벤트 schema
+│   │   │   │   └── service/seller_withdraw.py  # → outbox enqueue
+│   │   │   └── order/
+│   │   │       ├── event/              # refund saga schemas + 핸들러
+│   │   │       ├── worker/             # 스케줄러 워커 (모두 이벤트 발행)
+│   │   │       └── service/seller_order.py
+│   │   ├── core/
+│   │   │   ├── kafka/                  # producer + consumer + DLQ
+│   │   │   ├── outbox/                 # model + repo + relay + enqueue
+│   │   │   ├── resilience/             # CircuitBreaker + retry
+│   │   │   └── internal_client/        # payment-backend HTTP 클라이언트
+│   │   ├── container.py                # dependency_injector DI
+│   │   └── main.py                     # lifespan: scheduler + relay + consumer
+│   ├── migration/versions/             # alembic
+│   └── test/unit/                      # tests
+│
+└── payment-backend/                    # 동일 구조 (단, scheduler 는 cart sweeper 만)
+    ├── app/
+    │   ├── domain/payment/
+    │   │   ├── event/                  # refund saga + seller_withdrawn 핸들러
+    │   │   └── service/
+    │   ├── core/                       # kafka/outbox/resilience 미러
+    │   ├── container.py
+    │   └── main.py
+    ├── migration/versions/
+    └── test/unit/                      # tests
+```
+
 ---
 
-## 👥 Contributor
+## 컨벤션
 
-|                       Backend                       |                 Frontend                  |
-| :-------------------------------------------------: | :---------------------------------------: |
-| [Hyeonsang Cho](https://github.com/hyeonsang010716) | [gimgyuwon](https://github.com/gimgyuwon) |
+| 영역 | 규칙 |
+|---|---|
+| **shared 패턴 미적용** | payload schema 를 양 서비스에 동일하게 자체 정의. 계약 변경 시 양쪽 동시 수정 |
+| **트랜잭션 경계** | `@transactional` 데코레이터 + `ContextVar` 로 nested 안전. service / repo 호출 자동 같은 세션 |
+| **outbox enqueue** | `await enqueue_event(self._session, ...)` — `@transactional` 안에서 호출하면 비즈니스 데이터와 함께 commit |
+| **handler 시그니처** | `async def handle(self, msg: ConsumerRecord) -> None`. 영구 실패는 `TerminalEventError` raise → DLQ |
+| **partition key** | `aggregate_id` — 같은 aggregate 의 이벤트 순서 보장 (예: `payment_id`) |
+| **schema 버전** | 헤더에 `schema_version="<n>"`. payload echo 는 `Payload(**other.model_dump())` 패턴으로 누락 사고 방지 |
+| **CRITICAL 로깅** | 운영자 보정이 필요한 시그널만. `[CRITICAL]` prefix 로 알람 룰이 grep |
+| **dead-letter 검사** | kafka-ui (http://localhost:8090) 또는 `kafka-console-consumer ... --topic <name>.dlq` |
 
 ---
 
-## 📜 라이선스
+## 개발 시작
 
-MIT License © 2025 **저렴한끼 (Cheap-Bob)**
+```bash
+# 1. .env 파일 (예시는 .env.example 참고)
+cp main-backend/.env.example main-backend/.env
+cp payment-backend/.env.example payment-backend/.env
+# → 필요한 값 채우기 (OAuth, AWS, SMTP, PortOne 등)
+
+# 2. 인프라 + 두 백엔드 기동
+docker compose up -d
+# kafka-init 가 토픽 8개 (4 비즈니스 + 4 DLQ) 명시 생성 후 종료
+# 두 backend 가 차례로 healthy
+
+# 3. 마이그레이션
+docker compose exec main-backend uv run alembic upgrade head
+docker compose exec payment-backend uv run alembic upgrade head
+
+# 4. health 확인
+curl localhost:8000/health    # main-backend
+curl localhost:8001/health    # payment-backend
+
+# 5. kafka-ui — 토픽 / consumer group / DLQ 메시지 보기
+open http://localhost:8090
+```
+
+### 단위 테스트
+
+```bash
+# 컨테이너 안에서
+docker exec cheapbob-main-backend bash -c "cd /main-backend && uv run pytest test/unit"
+docker exec cheapbob-payment-backend bash -c "cd /payment-backend && uv run pytest test/unit"
+```
+
+---
+
+## 운영 메모
+
+### Kafka 토픽 (비즈니스 + DLQ)
+
+```
+seller.store.withdrawn       seller.store.withdrawn.dlq
+order.refund.requested       order.refund.requested.dlq
+payment.refund.completed     payment.refund.completed.dlq
+payment.refund.failed        payment.refund.failed.dlq
+```
+
+DLQ retention 30일 (조사 / replay 시간 확보).
